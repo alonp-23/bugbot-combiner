@@ -522,24 +522,97 @@
     return null;
   }
 
-  async function postComment(body) {
-    const box = await waitFor(findCommentBox, 15000);
-    if (!box) return { error: "Couldn't find GitHub's comment box. Are you signed in?" };
-    const { textarea } = box;
-    if (textarea.value.trim()) return { error: 'The comment box already has an unsent draft, so nothing was posted.' };
-    textarea.focus();
+  function setBoxText(textarea, text) {
     // The native setter plus an input event, so GitHub's React box notices the change.
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, body);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, text);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    const button = await waitFor(() => {
-      const now = findCommentBox()?.button;
-      return now && !now.disabled && now.getAttribute('aria-disabled') !== 'true' ? now : null;
-    }, 5000);
-    if (!button) return { error: "GitHub's Comment button stayed disabled, so nothing was posted." };
+  }
+
+  // GitHub's HTML arrives with a comment box that its own code later replaces or takes over, and text typed
+  // before that is lost. So type until the text stays and the button works. Nothing is sent here.
+  async function typeComment(body) {
+    let found = false;
+    let typedAt = 0;
+    let ready = null;
+    for (const end = Date.now() + 25000; Date.now() < end; await sleep(200)) {
+      const box = findCommentBox();
+      if (!box) continue;
+      found = true;
+      const { textarea, button } = box;
+      const text = textarea.value;
+      if (text.trim() && text !== body) {
+        return { error: 'The comment box already has an unsent draft, so nothing was posted.' };
+      }
+      const enabled = !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+      if (text === body && enabled) {
+        // Still the same box one check later: GitHub's code is running and has the text.
+        if (ready === textarea) return box;
+        ready = textarea;
+        continue;
+      }
+      ready = null;
+      if (text === body && Date.now() - typedAt < 1000) continue;
+      textarea.focus();
+      // Empty it first: GitHub ignores an input event that doesn't change the text.
+      if (text) setBoxText(textarea, '');
+      setBoxText(textarea, body);
+      typedAt = Date.now();
+    }
+    return {
+      error: found
+        ? "GitHub's Comment button stayed disabled, so nothing was posted."
+        : "Couldn't find GitHub's comment box, so nothing was posted. Are you signed in?",
+    };
+  }
+
+  // My comment with this command, written after the click. The time check skips older ones that load late.
+  function findPostedComment(body, clickedAt, known) {
+    const me = document.querySelector('meta[name="user-login"]')?.content;
+    const [command] = body.split(/\s/);
+    return getCommentUnits().find((unit) => {
+      if (known.has(unit.id) || (me && getAuthorName(unit) !== me)) return false;
+      const time = Date.parse(unit.querySelector('relative-time')?.getAttribute('datetime'));
+      return time >= clickedAt - 10000 && getBodyEl(unit).textContent.trim().split(/\s/)[0] === command;
+    });
+  }
+
+  async function postComment(body) {
+    const { textarea, button, error } = await typeComment(body);
+    if (error) return { error };
+    const known = new Set(getCommentUnits().map((unit) => unit.id));
+    const clickedAt = Date.now();
     button.click();
-    // GitHub empties the box once the comment is saved, and keeps the text when it isn't.
-    const posted = await waitFor(() => !textarea.isConnected || !textarea.value, 15000);
+    // Proof is the new comment itself, or the same box staying empty: GitHub empties it once the comment is
+    // saved. A box that was replaced proves nothing.
+    let emptySince = 0;
+    const posted = await waitFor(() => {
+      if (findPostedComment(body, clickedAt, known)) return true;
+      if (!textarea.isConnected || textarea.value) emptySince = 0;
+      else emptySince = emptySince || Date.now();
+      return emptySince && Date.now() - emptySince >= 2000;
+    }, 15000);
     return posted ? { posted: true } : { error: "GitHub didn't confirm the comment. Check the page before you send it again." };
+  }
+
+  // The popup closes when this tab comes forward, so the reason has to be on the page.
+  function showNotice(text) {
+    document.getElementById('bugbot-combiner-notice')?.remove();
+    const notice = document.createElement('div');
+    notice.id = 'bugbot-combiner-notice';
+    notice.setAttribute('role', 'alert');
+    notice.style.cssText =
+      'position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;gap:12px;align-items:center;' +
+      'max-width:560px;padding:12px 16px;border-radius:8px;background:#b42318;color:#fff;font:14px/1.4 system-ui,sans-serif;' +
+      'box-shadow:0 8px 24px rgba(0,0,0,.35)';
+    const message = document.createElement('span');
+    message.textContent = `Bugbot Combiner: ${text}`;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = 'Dismiss';
+    close.style.cssText = 'border:1px solid #fff;border-radius:6px;padding:4px 8px;background:transparent;color:#fff;font:inherit;cursor:pointer';
+    close.addEventListener('click', () => notice.remove());
+    notice.append(message, close);
+    document.body.append(notice);
   }
 
   // ---------- prompt output ----------
@@ -757,6 +830,10 @@
     },
     getAgentList: async () => ({ agentList: await loadAgentList(getPullPath()) }),
     postComment: (msg) => postComment(msg.body),
+    showNotice: (msg) => {
+      showNotice(msg.text);
+      return {};
+    },
     diagnostics: () => ({ diagnostics: getDiagnostics() }),
   };
 

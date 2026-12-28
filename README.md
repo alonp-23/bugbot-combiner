@@ -42,7 +42,7 @@ An agent that reviews your PRs can tell the extension which files to mark as vie
 
 ## Factory commands
 
-Sending a command opens the PR's Conversation tab in the background, posts the comment from GitHub's own comment box as you, and closes the tab. If GitHub doesn't confirm the comment, the tab comes forward so you can check; it is never sent twice.
+Sending a command opens the PR's Conversation tab in the background, posts the comment from GitHub's own comment box as you, and closes the tab. If GitHub doesn't confirm the comment, the tab comes forward with the reason at the top, so you can check; it is never sent twice.
 
 **Learn** on a review comment fills `/learn` with that comment's file, line and text.
 

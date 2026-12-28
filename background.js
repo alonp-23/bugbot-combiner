@@ -30,8 +30,10 @@ async function postComment(pull, body) {
     chrome.tabs.remove(tab.id);
     return { posted: true };
   }
+  const error = result?.error || "GitHub didn't confirm the comment. Check the page before you send it again.";
+  await ask({ type: 'showNotice', text: `/${body.slice(1).split(' ')[0]}: ${error}` });
   chrome.tabs.update(tab.id, { active: true }).catch(() => {});
-  return { error: result?.error || "GitHub didn't confirm the comment. Check the page before you send it again." };
+  return { error };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
