@@ -274,8 +274,8 @@
   const LEGACY_THREAD = '.js-resolvable-timeline-thread-container, .review-thread-component';
   const KNOWN_BOTS = /^(coderabbitai|cursor|copilot|github-actions|dependabot|renovate|sonarcloud|codecov|vercel|linear|sentry|greptile|graphite-app)$/i;
 
-  function getCommentUnits() {
-    const units = Array.from(document.querySelectorAll('[id]')).filter(
+  function getCommentUnits(root = document) {
+    const units = Array.from(root.querySelectorAll('[id]')).filter(
       (el) => COMMENT_ID.test(el.id) && getBodyEl(el),
     );
     return units.filter((el) => !units.some((other) => other !== el && el.contains(other)));
@@ -285,13 +285,17 @@
     return unit.querySelector('.comment-body') || unit.querySelector('.markdown-body');
   }
 
-  function getAuthorName(unit) {
-    const el =
+  function getAuthorEl(unit) {
+    return (
       unit.querySelector('a[class*="AuthorName"]') ||
       unit.querySelector('.author') ||
       unit.querySelector('[data-hovercard-type="user"]') ||
-      unit.querySelector('a.Link--primary.text-bold');
-    return (el?.textContent || '').trim();
+      unit.querySelector('a.Link--primary.text-bold')
+    );
+  }
+
+  function getAuthorName(unit) {
+    return (getAuthorEl(unit)?.textContent || '').trim();
   }
 
   // GitHub App accounts are suffixed "[bot]"; some UIs drop the suffix, so also match known names.
@@ -348,9 +352,8 @@
 
   function getPermalink(unit) {
     const [, kind, id] = unit.id.match(COMMENT_ID);
-    const pullPath = location.pathname.match(/^\/[^/]+\/[^/]+\/pull\/\d+/)[0];
     const anchor = kind === 'issuecomment-' ? `issuecomment-${id}` : `discussion_r${id}`;
-    return `${location.origin}${pullPath}#${anchor}`;
+    return `${location.origin}${getPullPath()}#${anchor}`;
   }
 
   function getTitle(bodyEl, body) {
@@ -376,12 +379,167 @@
       const bot = isBotAuthor(author);
       if (!bot && !thread) continue;
       const bodyEl = getBodyEl(unit);
+      if (bot && readViewedList(bodyEl)) continue;
       const body = extractCommentBody(unit);
       if (!body) continue;
       const { file, line } = thread ? getFileAndLine(unit, thread) : { file: '', line: '' };
       result[bot ? 'bots' : 'humans'].push({ author, file, line, permalink, body, title: getTitle(bodyEl, body) });
     }
     return result;
+  }
+
+  // ---------- review agent's file list ----------
+  // A review agent (altahq/factory's traffic light) posts a comment on the PR with a JSON code block naming
+  // the files that don't need a human look: { "markViewed": ["path/a.ts"], "commit": "<head sha>" }.
+  const PULLS_STORAGE_KEY = 'agentFilesByPull';
+  const MAX_STORED_PULLS = 100;
+
+  function getPullPath() {
+    return location.pathname.match(/^\/[^/]+\/[^/]+\/pull\/\d+/)?.[0];
+  }
+
+  // Only apps count: anyone can comment on a public PR, and a list hides files from the
+  // reviewer. Logins can't contain brackets, so neither signal can be faked by a user name.
+  function isAppComment(unit) {
+    const el = getAuthorEl(unit);
+    if (!el || getBodyEl(unit).contains(el)) return false;
+    return /^(https:\/\/github\.com)?\/apps\//.test(el.getAttribute('href') || '') || /\[bot\]\s*$/i.test(el.textContent);
+  }
+
+  function parseViewedJson(text) {
+    if (!text.includes('"markViewed"')) return null;
+    try {
+      const { markViewed, commit } = JSON.parse(text);
+      if (!Array.isArray(markViewed)) return null;
+      return {
+        files: markViewed.filter((f) => typeof f === 'string' && f),
+        commit: typeof commit === 'string' ? commit : '',
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function readViewedList(bodyEl) {
+    return Array.from(bodyEl.querySelectorAll('pre'))
+      .map((pre) => parseViewedJson(pre.textContent))
+      .find(Boolean);
+  }
+
+  // The newest list wins, in case the agent posts a new comment per run.
+  function findAgentList(root) {
+    return getCommentUnits(root)
+      .filter(isAppComment)
+      .map((unit) => readViewedList(getBodyEl(unit)))
+      .filter(Boolean)
+      .pop();
+  }
+
+  async function getPullRecord(pull) {
+    const stored = await chrome.storage.local.get(PULLS_STORAGE_KEY);
+    return stored[PULLS_STORAGE_KEY]?.[pull] || {};
+  }
+
+  async function updatePullRecord(pull, patch) {
+    const { [pull]: current, ...rest } = (await chrome.storage.local.get(PULLS_STORAGE_KEY))[PULLS_STORAGE_KEY] || {};
+    const entries = [...Object.entries(rest), [pull, { ...current, ...patch }]].slice(-MAX_STORED_PULLS);
+    await chrome.storage.local.set({ [PULLS_STORAGE_KEY]: Object.fromEntries(entries) });
+  }
+
+  // Remember a list seen on the Conversation tab, for when the fetched page doesn't include it
+  // (GitHub folds long timelines and renders some comments client-side).
+  let lastRemembered = '';
+  function rememberAgentList() {
+    const pull = getPullPath();
+    const list = findAgentList(document);
+    if (!list) return;
+    const key = pull + JSON.stringify(list);
+    if (key === lastRemembered) return;
+    lastRemembered = key;
+    updatePullRecord(pull, { list });
+  }
+
+  // The Files changed tab doesn't contain the PR's comments, so read them from its Conversation page.
+  async function loadAgentList(pull) {
+    let list;
+    let head;
+    try {
+      const res = await fetch(pull, { headers: { Accept: 'text/html' } });
+      if (res.ok) {
+        const html = await res.text();
+        head = html.match(/"headSha":"([0-9a-f]{40})"/)?.[1];
+        list = findAgentList(new DOMParser().parseFromString(html, 'text/html'));
+      }
+    } catch (_) {
+      // Offline or blocked: fall back to the remembered list.
+    }
+    list = list || (await getPullRecord(pull)).list;
+    if (!list) return null;
+    return { ...list, stale: Boolean(head && list.commit && !head.startsWith(list.commit.toLowerCase())) };
+  }
+
+  // Accepts the agent's JSON, a plain JSON array, or one path per line (bullets and backticks are fine).
+  function parsePastedFiles(text) {
+    const clean = text.replace(/^\s*```.*$/gm, '').trim();
+    const list = parseViewedJson(clean);
+    if (list) return list.files;
+    try {
+      const parsed = JSON.parse(clean);
+      if (Array.isArray(parsed)) return parsed.filter((f) => typeof f === 'string' && f);
+    } catch (_) {
+      // Not JSON: one path per line.
+    }
+    return clean
+      .split('\n')
+      .map((line) => line.trim().replace(/^[-*]\s+/, '').replace(/^`(.*)`$/, '$1').replace(/^\.\//, ''))
+      .filter(Boolean);
+  }
+
+  // ---------- posting a comment ----------
+  // Runs in a background tab that background.js opens on the Conversation page: types into GitHub's own
+  // comment box and presses its button, so the comment is posted as the signed-in user.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function waitFor(check, ms) {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) {
+      const found = check();
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // The box for a new comment is the page's last one; the boxes before it answer review threads.
+  function findCommentBox() {
+    const buttons = Array.from(document.querySelectorAll('button')).filter((b) => b.textContent.trim() === 'Comment');
+    for (const button of buttons.reverse()) {
+      if (button.closest(`[id^="discussion_r"], ${LEGACY_THREAD}`)) continue;
+      let node = button.parentElement;
+      for (let i = 0; i < 12 && node && node !== document.body; i++, node = node.parentElement) {
+        const textarea = node.querySelector('textarea');
+        if (textarea) return { textarea, button };
+      }
+    }
+    return null;
+  }
+
+  async function postComment(body) {
+    const box = await waitFor(findCommentBox, 15000);
+    if (!box) return { error: "Couldn't find GitHub's comment box. Are you signed in?" };
+    const { textarea } = box;
+    if (textarea.value.trim()) return { error: 'The comment box already has an unsent draft, so nothing was posted.' };
+    textarea.focus();
+    // The native setter plus an input event, so GitHub's React box notices the change.
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, body);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    const button = await waitFor(() => {
+      const now = findCommentBox()?.button;
+      return now && !now.disabled && now.getAttribute('aria-disabled') !== 'true' ? now : null;
+    }, 5000);
+    if (!button) return { error: "GitHub's Comment button stayed disabled, so nothing was posted." };
+    button.click();
+    // GitHub empties the box once the comment is saved, and keeps the text when it isn't.
+    const posted = await waitFor(() => !textarea.isConnected || !textarea.value, 15000);
+    return posted ? { posted: true } : { error: "GitHub didn't confirm the comment. Check the page before you send it again." };
   }
 
   // ---------- prompt output ----------
@@ -412,6 +570,7 @@
             meta: [it.author, locationLabel(it)].filter(Boolean).join(' · '),
             body: it.body.startsWith(it.title) ? it.body.slice(it.title.length).trim() || it.body : it.body,
             permalink: it.permalink,
+            quote: [locationLabel(it), it.body].filter(Boolean).join('\n\n'),
             text: formatComment(it, 0),
           })),
         },
@@ -454,7 +613,6 @@
 
   // Files that are noise in review (translations, tests, help-center content).
   const AUTO_VIEWED_PATTERNS = [/(^|\/)i18n\//, /\.test\.[^/]+$/, /(^|\/)help-center\//];
-  const AUTO_VIEWED_STORAGE_KEY = 'autoMarkNoiseViewed';
 
   function isNoisePath(path) {
     return AUTO_VIEWED_PATTERNS.some((re) => re.test(path));
@@ -521,54 +679,84 @@
   }
 
   // Lives in the page so a run keeps going after the popup closes; the popup polls it.
-  const markState = { running: false, mode: null, done: 0, result: null };
+  const markState = { running: false, mode: null, done: 0, result: null, missing: 0 };
 
-  async function runMark(mode) {
+  async function runMark(mode, files = []) {
     if (markState.running) return;
     const scrollY = window.scrollY;
-    Object.assign(markState, { running: true, mode, done: 0, result: null });
-    const n = await setAllViewed(
-      mode !== 'unviewed',
-      (done) => (markState.done = done),
-      mode === 'noise' ? isNoisePath : undefined,
-    );
+    const wanted = new Set(files);
+    const found = new Set();
+    const filters = {
+      noise: isNoisePath,
+      files: (path) => wanted.has(path) && Boolean(found.add(path)),
+    };
+    Object.assign(markState, { running: true, mode, done: 0, result: null, missing: 0 });
+    const n = await setAllViewed(mode !== 'unviewed', (done) => (markState.done = done), filters[mode]);
     window.scrollTo({ top: scrollY });
-    Object.assign(markState, { running: false, result: n });
+    Object.assign(markState, { running: false, result: n, missing: wanted.size - found.size });
   }
 
-  let autoMarkEnabled = false;
-  chrome.storage.sync.get(AUTO_VIEWED_STORAGE_KEY).then((stored) => {
-    autoMarkEnabled = Boolean(stored[AUTO_VIEWED_STORAGE_KEY]);
+  // Each list is applied once per PR, across reloads: a file you un-view, or one that changed
+  // after the agent looked at it, stays open until the agent posts a new list.
+  async function autoMarkAgentFiles(pull) {
+    const list = await loadAgentList(pull);
+    if (!list?.files.length || list.stale) return;
+    const listId = JSON.stringify([list.commit, list.files]);
+    if ((await getPullRecord(pull)).applied === listId) return;
+    if (getPullPath() !== pull || markState.running) return;
+    await runMark('files', list.files);
+    if (getPullPath() === pull && getDiffEntries().length) await updatePullRecord(pull, { applied: listId });
+  }
+
+  const AutoMarks = {
+    autoMarkNoiseViewed: () => runMark('noise'),
+    autoMarkAgentFiles,
+  };
+  const autoSettings = {};
+  chrome.storage.sync.get(Object.keys(AutoMarks)).then((stored) => {
+    Object.assign(autoSettings, stored);
     refresh();
   });
-  chrome.storage.onChanged.addListener((changes) => {
-    if (!(AUTO_VIEWED_STORAGE_KEY in changes)) return;
-    autoMarkEnabled = Boolean(changes[AUTO_VIEWED_STORAGE_KEY].newValue);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'sync') return;
+    for (const key of Object.keys(AutoMarks)) {
+      if (key in changes) autoSettings[key] = changes[key].newValue;
+    }
     refresh();
   });
 
-  // Runs once per PR per page session, so manually un-viewing a file sticks.
-  const autoMarkedPulls = new Set();
-  function maybeAutoMarkNoise() {
-    if (!autoMarkEnabled || !getDiffEntries().length) return;
-    const pullKey = location.pathname.match(/^\/[^/]+\/[^/]+\/pull\/\d+/)?.[0];
-    if (!pullKey || autoMarkedPulls.has(pullKey) || markState.running) return;
-    autoMarkedPulls.add(pullKey);
-    runMark('noise');
+  // Each runs once per PR per page session, so manually un-viewing a file sticks.
+  const autoMarked = new Set();
+  let autoMarking = false;
+  async function maybeAutoMark() {
+    if (autoMarking || markState.running || !getDiffEntries().length) return;
+    const pull = getPullPath();
+    autoMarking = true;
+    try {
+      for (const [key, run] of Object.entries(AutoMarks)) {
+        if (!autoSettings[key] || autoMarked.has(key + pull)) continue;
+        autoMarked.add(key + pull);
+        await run(pull);
+      }
+    } finally {
+      autoMarking = false;
+    }
   }
 
   // ---------- popup messaging ----------
   function isPullPage() {
-    return /^\/[^/]+\/[^/]+\/pull\/\d+/.test(location.pathname);
+    return Boolean(getPullPath());
   }
 
   const MessageHandlers = {
     getState: () => ({ datasets: buildDatasets() }),
     getMarkState: () => ({}),
     mark: (msg) => {
-      runMark(msg.mode);
+      runMark(msg.mode, msg.text ? parsePastedFiles(msg.text) : msg.files);
       return {};
     },
+    getAgentList: async () => ({ agentList: await loadAgentList(getPullPath()) }),
+    postComment: (msg) => postComment(msg.body),
     diagnostics: () => ({ diagnostics: getDiagnostics() }),
   };
 
@@ -579,7 +767,16 @@
       sendResponse({ onPull: false });
       return;
     }
-    sendResponse({ onPull: true, hasDiff: getDiffEntries().length > 0, mark: markState, ...handler(msg) });
+    Promise.resolve(handler(msg)).then((result) =>
+      sendResponse({
+        onPull: true,
+        pull: getPullPath(),
+        hasDiff: getDiffEntries().length > 0,
+        mark: markState,
+        ...result,
+      }),
+    );
+    return true;
   });
 
   // ---------- toolbar badge + lifecycle ----------
@@ -596,7 +793,10 @@
         // Extension was reloaded; this orphaned content script can't talk to it anymore.
       }
     }
-    if (isPullPage()) maybeAutoMarkNoise();
+    if (isPullPage()) {
+      rememberAgentList();
+      maybeAutoMark();
+    }
   }
 
   let debounce;

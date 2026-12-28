@@ -1,4 +1,33 @@
-const AUTO_VIEWED_STORAGE_KEY = 'autoMarkNoiseViewed';
+const AutoToggles = {
+  auto: 'autoMarkNoiseViewed',
+  'auto-agent': 'autoMarkAgentFiles',
+};
+
+// The comments that altahq/factory listens to, and the repos where it does.
+const FACTORY_REPOS = ['altahq/alta'];
+const COMMANDS = [
+  {
+    name: 'review',
+    hint: 'Code reviewer, plus the design reviewer when a UI file changed. Reviews the newest commit, also on a draft. altahq members only.',
+  },
+  {
+    name: 'codey',
+    hint: 'Sends work back to Codey, on a pull request that it made. altahq members only.',
+    text: 'What must change?',
+  },
+  {
+    name: 'approved',
+    hint: "The factory's App approves a yellow commit. Anyone can send it, the author too. It never works on a red one.",
+  },
+  { name: 'verify', hint: 'The verifier tests the newest commit on a cloud machine, also on a draft.' },
+  { name: 'risk', hint: 'The risk reviewer gives the colour again.' },
+  {
+    name: 'learn',
+    hint: 'The learner turns feedback into an automatic check. "Learn" on a review comment above fills this in.',
+    text: 'What should it catch next time?',
+  },
+  { name: 'scan', hint: 'Scans for errors now, and starts at most 1 fix. altahq members only.' },
+];
 const TABS = [
   { key: 'bots', label: 'Bots' },
   { key: 'humans', label: 'Humans' },
@@ -7,6 +36,7 @@ const MarkLabels = {
   noise: 'i18n / tests / help-center',
   viewed: 'all files viewed',
   unviewed: 'all files unviewed',
+  files: 'listed files',
 };
 
 const $ = (id) => document.getElementById(id);
@@ -14,6 +44,9 @@ let tabId;
 let datasets = {};
 let active = 'bots';
 let pollTimer;
+let agentFiles = [];
+let pull = '';
+let command = null;
 
 function showMessage(text) {
   $('message').textContent = text;
@@ -98,6 +131,18 @@ function renderList(items) {
         open.textContent = 'Open';
         actions.append(open);
       }
+      if (!$('factory').hidden) {
+        const learn = document.createElement('button');
+        learn.type = 'button';
+        learn.className = 'btn ghost small';
+        learn.textContent = 'Learn';
+        learn.title = 'Turn this comment into an automatic check with /learn';
+        learn.addEventListener('click', () => {
+          selectCommand(COMMANDS.find(({ name }) => name === 'learn'), item.quote);
+          $('factory').scrollIntoView({ block: 'start' });
+        });
+        actions.append(learn);
+      }
       const copy = document.createElement('button');
       copy.type = 'button';
       copy.className = 'btn small';
@@ -127,9 +172,12 @@ function renderMark({ hasDiff, mark }) {
   if (mark.running) {
     $('mark-status').textContent = `Marking ${MarkLabels[mark.mode]}… (${mark.done} changed)`;
   } else if (mark.result != null) {
-    $('mark-status').textContent = mark.result
+    const summary = mark.result
       ? `Marked ${MarkLabels[mark.mode]} — ${mark.result} file(s) changed.`
       : `Nothing to change for ${MarkLabels[mark.mode]}.`;
+    $('mark-status').textContent = mark.missing
+      ? `${summary} ${mark.missing} listed file(s) weren't found on this page.`
+      : summary;
   } else {
     $('mark-status').textContent = '';
   }
@@ -140,6 +188,66 @@ function renderMark({ hasDiff, mark }) {
 async function pollMark() {
   const state = await send({ type: 'getMarkState' });
   if (state?.onPull) renderMark(state);
+}
+
+async function loadAgentList() {
+  const list = (await send({ type: 'getAgentList' }))?.agentList;
+  if (!list?.files.length) return;
+  agentFiles = list.files;
+  $('mark-agent').textContent = `Mark ${agentFiles.length} file(s) from the review agent viewed`;
+  $('agent-hint').hidden = !list.stale;
+  $('agent').hidden = false;
+}
+
+// What each "files" button marks: the agent's list, or whatever was pasted.
+const FilePayloads = {
+  'mark-agent': () => ({ files: agentFiles }),
+  'mark-paste': () => ({ text: $('paste').value }),
+};
+
+function renderCommands() {
+  $('commands').replaceChildren(
+    ...COMMANDS.map((cmd) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `chip${cmd === command ? ' active' : ''}`;
+      btn.textContent = `/${cmd.name}`;
+      btn.title = cmd.hint;
+      btn.addEventListener('click', () => selectCommand(cmd));
+      return btn;
+    }),
+  );
+}
+
+// Picking a command only shows what it does; nothing is posted until Send.
+function selectCommand(cmd, text = '') {
+  command = cmd;
+  renderCommands();
+  $('command-hint').textContent = cmd.hint;
+  $('command-text').hidden = !cmd.text;
+  $('command-text').required = Boolean(cmd.text);
+  $('command-text').placeholder = cmd.text || '';
+  $('command-text').value = text;
+  $('command-send').textContent = `Comment /${cmd.name}`;
+  $('command-status').textContent = '';
+  $('command-form').hidden = false;
+}
+
+async function sendCommand(event) {
+  event.preventDefault();
+  // A quoted comment must not notify the people it mentions.
+  const text = command.text ? $('command-text').value.trim().replace(/@(?=\w)/g, '@\u200b') : '';
+  if (command.text && !text) return;
+  const { name } = command;
+  const controls = [$('command-send'), $('command-text'), ...$('commands').children];
+  controls.forEach((el) => (el.disabled = true));
+  $('command-status').textContent = `Posting /${name}…`;
+  const res = await chrome.runtime
+    .sendMessage({ type: 'sendCommand', pull, body: [`/${name}`, text].filter(Boolean).join(' ') })
+    .catch((e) => ({ error: e.message }));
+  controls.forEach((el) => (el.disabled = false));
+  if (res?.posted) $('command-form').hidden = true;
+  $('command-status').textContent = res?.posted ? `Posted /${name} on this PR.` : res?.error || 'Something went wrong.';
 }
 
 async function flash(btn, text) {
@@ -177,11 +285,11 @@ async function init() {
   $('song-shuffle').addEventListener('click', showRandomSong);
   loadSongs().then(showRandomSong);
 
-  const stored = await chrome.storage.sync.get(AUTO_VIEWED_STORAGE_KEY);
-  $('auto').checked = Boolean(stored[AUTO_VIEWED_STORAGE_KEY]);
-  $('auto').addEventListener('change', (e) =>
-    chrome.storage.sync.set({ [AUTO_VIEWED_STORAGE_KEY]: e.target.checked }),
-  );
+  const stored = await chrome.storage.sync.get(Object.values(AutoToggles));
+  Object.entries(AutoToggles).forEach(([id, key]) => {
+    $(id).checked = Boolean(stored[key]);
+    $(id).addEventListener('change', (e) => chrome.storage.sync.set({ [key]: e.target.checked }));
+  });
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   tabId = tab?.id;
@@ -202,9 +310,14 @@ async function init() {
 
   datasets = state.datasets;
   active = TABS.find(({ key }) => datasets[key].count)?.key || 'bots';
+  pull = state.pull;
   $('content').hidden = false;
+  $('factory').hidden = !FACTORY_REPOS.some((repo) => pull.startsWith(`/${repo}/`));
+  renderCommands();
+  $('command-form').addEventListener('submit', sendCommand);
   renderTabs();
   renderMark(state);
+  if (state.hasDiff) loadAgentList();
 
   $('copy').addEventListener('click', () => copyText(datasets[active].text, $('copy')));
 
@@ -217,7 +330,9 @@ async function init() {
 
   document.querySelectorAll('[data-mode]').forEach((btn) =>
     btn.addEventListener('click', async () => {
-      const res = await send({ type: 'mark', mode: btn.dataset.mode });
+      const payload = FilePayloads[btn.id]?.() || {};
+      if (btn.id === 'mark-paste' && !payload.text.trim()) return;
+      const res = await send({ type: 'mark', mode: btn.dataset.mode, ...payload });
       if (res?.onPull) renderMark(res);
     }),
   );

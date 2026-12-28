@@ -39,10 +39,29 @@
         </div>
       </section>
 
+      <section class="section" id="factory" hidden>
+        <div class="section-title">Factory commands</div>
+        <div class="chips" id="commands"></div>
+        <form id="command-form" class="command" hidden>
+          <div id="command-hint" class="hint"></div>
+          <textarea id="command-text" class="output" aria-label="Text after the command"></textarea>
+          <div class="row end">
+            <button id="command-send" class="btn primary" type="submit"></button>
+          </div>
+        </form>
+        <div id="command-status" class="hint" role="status"></div>
+      </section>
+
       <section class="section">
         <div class="section-title">Files changed</div>
         <div id="files-hint" class="hint" hidden>Open the “Files changed” tab to mark files as viewed.</div>
         <div id="files-actions">
+          <div id="agent" class="agent" hidden>
+            <button id="mark-agent" class="btn block" type="button" data-mode="files"></button>
+            <div id="agent-hint" class="hint" hidden>
+              This list was made for an older commit, so some of these files may have changed since.
+            </div>
+          </div>
           <button id="mark-noise" class="btn block" type="button" data-mode="noise">
             Mark i18n / tests / help-center viewed
           </button>
@@ -50,12 +69,29 @@
             <button class="btn grow" type="button" data-mode="viewed">Mark all viewed</button>
             <button class="btn grow" type="button" data-mode="unviewed">Mark all unviewed</button>
           </div>
+          <details class="paste">
+            <summary>Mark a list of files…</summary>
+            <textarea
+              id="paste"
+              class="output"
+              aria-label="Files to mark as viewed"
+              placeholder="One path per line, or the review agent's JSON"
+            ></textarea>
+            <div class="row end">
+              <button id="mark-paste" class="btn" type="button" data-mode="files">Mark these viewed</button>
+            </div>
+          </details>
           <div id="mark-status" class="hint"></div>
         </div>
         <label class="toggle">
           <input type="checkbox" id="auto" />
           <span class="switch"></span>
           <span>Auto-mark i18n / tests / help-center when I open a PR</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="auto-agent" />
+          <span class="switch"></span>
+          <span>Auto-mark the review agent's list when I open a PR</span>
         </label>
       </section>
     </main>
