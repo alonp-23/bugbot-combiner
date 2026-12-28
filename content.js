@@ -786,7 +786,7 @@
     autoMarkAgentFiles,
   };
   const autoSettings = {};
-  chrome.storage.sync.get(Object.keys(AutoMarks)).then((stored) => {
+  chrome.storage.sync.get({ autoMarkNoiseViewed: false, autoMarkAgentFiles: true }).then((stored) => {
     Object.assign(autoSettings, stored);
     refresh();
   });

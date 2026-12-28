@@ -38,7 +38,7 @@ An agent that reviews your PRs can tell the extension which files to mark as vie
 - List the files to **close**, as exact paths from the repo root. Files the agent didn't mention stay open.
 - The comment must come from a GitHub App or `github-actions[bot]`. Lists posted by people are ignored, since anyone could use one to hide a file from you. If there are several, the last one wins.
 - `commit` is optional. With it, a list made for an older commit isn't applied automatically.
-- Turn on **Auto-mark the review agent's list** in the popup to apply it when you open Files changed. Each list is applied once, so files you un-view stay open.
+- The list is applied by itself when you open Files changed. To stop that, turn off **Auto-mark the review agent's list** in the popup. Each list is applied once, so files you un-view stay open.
 
 ## Factory commands
 

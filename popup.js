@@ -285,7 +285,7 @@ async function init() {
   $('song-shuffle').addEventListener('click', showRandomSong);
   loadSongs().then(showRandomSong);
 
-  const stored = await chrome.storage.sync.get(Object.values(AutoToggles));
+  const stored = await chrome.storage.sync.get({ autoMarkNoiseViewed: false, autoMarkAgentFiles: true });
   Object.entries(AutoToggles).forEach(([id, key]) => {
     $(id).checked = Boolean(stored[key]);
     $(id).addEventListener('change', (e) => chrome.storage.sync.set({ [key]: e.target.checked }));
